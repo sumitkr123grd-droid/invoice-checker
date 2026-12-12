@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Invoice check</title>
+<style>
+:root{--bg:#f6f7f9;--card:#fff;--ink:#1b2430;--mute:#667085;--line:#e3e6eb;--ok:#177245;--okbg:#e3f4ea;--warn:#8a5a00;--warnbg:#fff1d6;--bad:#a4262c;--badbg:#fde4e4;--acc:#2446d6}
+@media(prefers-color-scheme:dark){:root{--bg:#12161c;--card:#1b212a;--ink:#e8ecf2;--mute:#97a1b0;--line:#2c3440;--ok:#6fd49a;--okbg:#17342500;--warn:#f0c060;--warnbg:#3a2e12;--bad:#ff8a8f;--badbg:#3d1a1c;--acc:#7f9bff}}
+*{box-sizing:border-box}body{margin:0;font:16px/1.5 system-ui,sans-serif;background:var(--bg);color:var(--ink)}
+main{max-width:760px;margin:0 auto;padding:20px 16px 60px}
+h1{font-size:1.5rem;margin:0 0 4px}p.sub{color:var(--mute);margin:0 0 16px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:14px}
+input[type=file]{width:100%;padding:10px;border:1px dashed var(--line);border-radius:8px;background:var(--bg);color:var(--ink)}
+button{font:inherit;padding:10px 16px;border-radius:8px;border:0;background:var(--acc);color:#fff;cursor:pointer}
+button.alt{background:transparent;color:var(--ink);border:1px solid var(--line)}button:disabled{opacity:.5}
+button:focus-visible,input:focus-visible{outline:3px solid var(--acc);outline-offset:2px}
+.banner{border-radius:10px;padding:14px 16px;font-weight:600;margin-bottom:14px}
+.banner small{display:block;font-weight:400;margin-top:2px}
+.safe{background:var(--okbg);color:var(--ok)}.review{background:var(--warnbg);color:var(--warn)}.stop{background:var(--badbg);color:var(--bad)}
+table{width:100%;border-collapse:collapse}td,th{padding:6px 4px;text-align:left;border-bottom:1px solid var(--line);vertical-align:top}
+.wrap{overflow-x:auto}.num{text-align:right;font-variant-numeric:tabular-nums}
+.f{display:flex;justify-content:space-between;gap:12px;padding:7px 0;border-bottom:1px solid var(--line)}.f span:first-child{color:var(--mute)}
+.chip{font-size:.8rem;padding:1px 8px;border-radius:99px;margin-left:6px}
+.chip.error{background:var(--badbg);color:var(--bad)}.chip.warn{background:var(--warnbg);color:var(--warn)}
+ul.checks{list-style:none;padding:0;margin:0}ul.checks li{padding:6px 0;border-bottom:1px solid var(--line)}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}.err{color:var(--bad)}
+</style></head><body><main>
+<h1>Invoice check</h1><p class="sub">Upload an invoice. See what was read, and what needs a human look before payment.</p>
+<div class="card"><input id="file" type="file" accept="application/pdf,image/png,image/jpeg,image/webp" aria-label="Invoice file">
+<div class="row"><button id="go">Read invoice</button><button class="alt" id="hist">Approved history</button></div>
+<p id="status" class="sub" role="status"></p></div>
+<div id="out"></div>
+<script>
+const $=id=>document.getElementById(id), HK='approvedInvoices';
+const hist=()=>{try{return JSON.parse(localStorage.getItem(HK)||'[]')}catch{return[]}};
+const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const money=(n,c)=>n==null?'—':Number(n).toLocaleString(undefined,{minimumFractionDigits:2})+(c?' '+c:'');
+const near=(a,b)=>Math.abs(a-b)<=0.011;
+const key=d=>[(d.vendor||'').toLowerCase().replace(/\W/g,''),(d.invoice_number||'').toLowerCase().replace(/\W/g,'')].join('|');
+
+function validate(d){
+  const r=[],add=(level,msg)=>r.push({level,msg});
+  [['vendor','Vendor'],['invoice_number','Invoice number'],['invoice_date','Invoice date'],['total','Total']].forEach(([k,l])=>{if(d[k]==null||d[k]==='')add('error',l+' is missing')});
+  if(!d.currency)add('warn','Currency not shown on the invoice');
+  if(!d.line_items?.length)add('error','No line items found');
+  const dt=x=>x&&!isNaN(Date.parse(x));
+  if(d.invoice_date&&!dt(d.invoice_date))add('error','Invoice date is not a valid date');
+  if(d.due_date&&!dt(d.due_date))add('error','Due date is not a valid date');
+  if(dt(d.invoice_date)&&dt(d.due_date)&&Date.parse(d.due_date)<Date.parse(d.invoice_date))add('error','Due date is before the invoice date');
+  if(dt(d.invoice_date)&&Date.parse(d.invoice_date)>Date.now()+864e5)add('warn','Invoice date is in the future');
+  let sum=0,sumOk=true;
+  (d.line_items||[]).forEach((li,i)=>{
+    if(li.amount==null){sumOk=false;add('warn',`Line ${i+1} has no amount`);return}
+    sum+=li.amount;
+    if(li.quantity!=null&&li.unit_price!=null&&!near(li.quantity*li.unit_price,li.amount))add('error',`Line ${i+1}: ${li.quantity} × ${li.unit_price} ≠ ${li.amount}`);
+  });
+  if(d.subtotal!=null&&sumOk&&d.line_items?.length&&!near(sum,d.subtotal))add('error',`Line items add up to ${sum.toFixed(2)}, but subtotal is ${d.subtotal}`);
+  const base=d.subtotal??(sumOk&&d.line_items?.length?sum:null);
+  if(base!=null&&d.total!=null){
+    if(!near(base+(d.tax||0),d.total))add('error',`Subtotal ${base.toFixed(2)} + tax ${d.tax??0} ≠ total ${d.total}`);
+    if(d.tax==null)add('warn','Tax not shown, so the total could not be fully checked');
+  }
+  if(d.total!=null&&d.total<=0)add('error','Total is zero or negative (credit note?)');
+  const c=d.confidence||{};
+  Object.entries(c).forEach(([k,v])=>{if(v<0.8)add('warn',`Low reading confidence for ${k.replace('_',' ')} (${Math.round(v*100)}%)`)});
+  if(d.notes)add('warn','Reader note: '+d.notes);
+  const dup=hist().find(h=>key(h)===key(d)&&key(d)!=='|');
+  if(dup)add('error',`Possible duplicate: ${dup.vendor} #${dup.invoice_number} was approved on ${dup.approvedAt.slice(0,10)} for ${money(dup.total)}`);
+  else if(hist().some(h=>h.vendor===d.vendor&&h.total===d.total&&d.total!=null))add('warn','Same vendor and total as an earlier approved invoice');
+  return r;
+}
+function render(d){
+  const r=validate(d),errs=r.filter(x=>x.level==='error'),warns=r.filter(x=>x.level==='warn');
+  const state=errs.length?'stop':warns.length?'review':'safe';
+  const head={stop:['Needs a human look',`${errs.length} problem(s) found. Do not approve until resolved.`],review:['Check before approving',`${warns.length} item(s) to confirm.`],safe:['Safe to approve','All checks passed.']}[state];
+  const fields=[['Vendor','vendor'],['Invoice number','invoice_number'],['Invoice date','invoice_date'],['Due date','due_date']];
+  const bad=new Set(),flag={};
+  r.forEach(x=>{const m=x.msg.toLowerCase();['vendor','invoice number','invoice date','due date','total','subtotal'].forEach(k=>{if(m.includes(k))flag[k]=x.level})});
+  const chip=k=>flag[k]?`<span class="chip ${flag[k]}">${flag[k]==='error'?'check':'confirm'}</span>`:'';
+  const li=(d.line_items||[]).map(x=>`<tr><td>${esc(x.description)}</td><td class="num">${esc(x.quantity??'—')}</td><td class="num">${esc(x.unit_price??'—')}</td><td class="num">${esc(x.amount??'—')}</td></tr>`).join('');
+  $('out').innerHTML=`<div class="banner ${state}">${head[0]}<small>${head[1]}</small></div>
+  <div class="card">${fields.map(([l,k])=>`<div class="f"><span>${l}</span><span>${esc(d[k]??'—')}${chip(l.toLowerCase())}</span></div>`).join('')}
+  <div class="f"><span>Currency</span><span>${esc(d.currency??'—')}</span></div></div>
+  <div class="card wrap"><table><tr><th>Item</th><th class="num">Qty</th><th class="num">Unit</th><th class="num">Amount</th></tr>${li||'<tr><td colspan=4>None found</td></tr>'}</table>
+  <div class="f"><span>Subtotal</span><span>${money(d.subtotal)}${chip('subtotal')}</span></div><div class="f"><span>Tax</span><span>${money(d.tax)}</span></div>
+  <div class="f"><span><b>Total</b></span><span><b>${money(d.total,d.currency)}</b>${chip('total')}</span></div></div>
+  <div class="card"><b>Checks</b><ul class="checks">${r.length?r.map(x=>`<li>${x.level==='error'?'✖':'⚠'} ${esc(x.msg)}</li>`).join(''):'<li>✔ Totals, dates, required fields and duplicates all check out</li>'}</ul>
+  <div class="row"><button id="ok">${errs.length?'Approve anyway (override)':'Approve'}</button><button class="alt" id="json">Copy JSON</button></div></div>`;
+  $('ok').onclick=()=>{if(errs.length&&!confirm('This invoice has problems. Approve anyway?'))return;
+    const h=hist();h.push({...d,approvedAt:new Date().toISOString(),overridden:!!errs.length});localStorage.setItem(HK,JSON.stringify(h));$('ok').textContent='Approved';$('ok').disabled=true};
+  $('json').onclick=()=>navigator.clipboard.writeText(JSON.stringify(d,null,2));
+}
+$('go').onclick=async()=>{
+  const f=$('file').files[0];if(!f){$('status').textContent='Choose a PDF or image first.';return}
+  if(f.size>3.2*1024*1024){$('status').innerHTML='<span class="err">File is over 3 MB. Upload a smaller scan.</span>';return}
+  $('go').disabled=true;$('status').textContent='Reading invoice…';$('out').innerHTML='';
+  try{
+    const b64=await new Promise((ok,no)=>{const fr=new FileReader();fr.onload=()=>ok(fr.result.split(',')[1]);fr.onerror=no;fr.readAsDataURL(f)});
+    const res=await fetch('/api/extract',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({mediaType:f.type,data:b64})});
+    let d;try{d=await res.json()}catch{throw new Error('The /api/extract server function was not found. Open the deployed Vercel link (or run "vercel dev"), not the local file.')}
+    if(!res.ok)throw new Error(d.error);
+    $('status').textContent='';render(d);
+  }catch(e){$('status').innerHTML='<span class="err">'+esc(e.message)+'</span>'}
+  $('go').disabled=false;
+};
+$('hist').onclick=()=>{const h=hist();$('out').innerHTML=`<div class="card wrap"><b>Approved on this device (${h.length})</b><table>${h.map(x=>`<tr><td>${esc(x.vendor)}</td><td>${esc(x.invoice_number)}</td><td class="num">${money(x.total)}</td><td>${x.overridden?'override':''}</td></tr>`).join('')}</table><div class="row"><button class="alt" id="clr">Clear history</button></div></div>`;$('clr').onclick=()=>{localStorage.removeItem(HK);$('hist').click()}};
+</script></main></body></html>
